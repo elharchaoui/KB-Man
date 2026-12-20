@@ -444,6 +444,23 @@ With `qdrant_url` set (server mode), setup creates payload indexes: keyword on
 `platform`, `type`, `document_id`, `source`; datetime on `posted_at`, `imported_at`;
 prefix text on `author_search`. Embedded mode filters by scan (indexes are a no-op there).
 
+### Obsolete-content review
+
+`kb review-obsolete --source linkedin --file <export.json> --out <review.json> --html <review.html>`
+classifies each post with an LLM (default `anthropic/claude-haiku-5.5` via
+OpenRouter, override with `--model` or `$KB_REVIEW_MODEL`; batches of 20, 4 in
+parallel). Each post gets `verdict` (keep | obsolete | unsure), `category`,
+a one-line `reason`, and `stored` (already in the KB). The command changes
+nothing in the KB. The HTML page is self-contained and filterable.
+
+Acting on the verdicts:
+
+```
+kb delete-reviewed --review <review.json> --verdict obsolete --dry-run   # list
+kb delete-reviewed --review <review.json> --verdict obsolete             # asks to confirm
+kb import linkedin --file <export.json> --review <review.json> --skip-verdict obsolete [--skip-verdict unsure]
+```
+
 Export files hold personal data: keep them in `~/.kb/imports/`, never in the repo.
 
 ## Tool Interface

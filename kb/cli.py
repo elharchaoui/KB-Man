@@ -270,9 +270,14 @@ def _import_command(platform: str):
                   help="JSON export written by the collector script")
     @click.option("--tags", "-t", multiple=True, help="Extra tags for every imported post")
     @click.option("--dry-run", is_flag=True, help="Parse and dedupe only; store nothing")
+    @click.option("--review", "review_path", type=click.Path(exists=True, dir_okay=False),
+                  help="Verdict file from `kb review-obsolete`")
+    @click.option("--skip-verdict", multiple=True, type=click.Choice(["obsolete", "unsure", "keep"]),
+                  help="Skip posts with this verdict (repeatable; needs --review)")
     @click.pass_context
     @async_command
-    async def command(ctx: click.Context, file_path: str, tags: tuple[str, ...], dry_run: bool) -> None:
+    async def command(ctx: click.Context, file_path: str, tags: tuple[str, ...], dry_run: bool,
+                      review_path: str | None, skip_verdict: tuple[str, ...]) -> None:
         from kb.importers import social
 
         posts, errors = social.load_export(file_path, platform)  # type: ignore[arg-type]
@@ -280,6 +285,17 @@ def _import_command(platform: str):
                    + (f" ({len(errors)} unreadable)" if errors else ""))
         for e in errors:
             click.echo(f"  ! {e}", err=True)
+        if skip_verdict:
+            if not review_path:
+                raise click.UsageError("--skip-verdict needs --review <verdict file>")
+            from kb.importers import review
+
+            verdicts = review.load_review(review_path)
+            before = len(posts)
+            posts = [p for p in posts if verdicts.get(p.url, {}).get("verdict") not in skip_verdict]
+            unreviewed = sum(1 for p in posts if p.url not in verdicts)
+            click.echo(f"skipping {before - len(posts)} posts with verdict {', '.join(skip_verdict)}"
+                       + (f"; {unreviewed} not in the review file (kept)" if unreviewed else ""))
 
         config: Config = ctx.obj["config"]
         kb = _make_kb(config)
@@ -324,3 +340,92 @@ def import_script(site: str) -> None:
 
     click.echo(f"// Open {social.START_URLS[site]} first.", err=True)
     click.echo(social.COLLECTORS[site].read_text())
+
+
+# ---------------------------------------------------------------------------
+# Review saved posts for obsolete content
+# ---------------------------------------------------------------------------
+
+@cli.command("review-obsolete")
+@click.option("--source", "platform", required=True, type=click.Choice(["x", "linkedin"]))
+@click.option("--file", "file_path", required=True, type=click.Path(exists=True, dir_okay=False),
+              help="Export JSON from the collector")
+@click.option("--out", "out_path", required=True, type=click.Path(dir_okay=False),
+              help="Where to write verdicts (JSON)")
+@click.option("--html", "html_path", type=click.Path(dir_okay=False), help="Also write a review page")
+@click.option("--model", default=None, help="OpenRouter model (default: $KB_REVIEW_MODEL or anthropic/claude-haiku-5.5)")
+@click.option("--batch-size", default=20, show_default=True)
+@click.option("--limit", type=int, default=None, help="Only the first N posts (for a trial run)")
+@click.option("--today", default=None, help="Reference date (default: today)")
+@click.pass_context
+@async_command
+async def review_obsolete(ctx: click.Context, platform: str, file_path: str, out_path: str,
+                          html_path: str | None, model: str | None, batch_size: int,
+                          limit: int | None, today: str | None) -> None:
+    """Classify saved posts as keep / obsolete / unsure with an LLM. Changes nothing in the KB."""
+    from collections import Counter
+    from datetime import date
+
+    from kb.importers import review, social
+
+    posts, errors = social.load_export(file_path, platform)  # type: ignore[arg-type]
+    if limit:
+        posts = posts[:limit]
+    model = model or os.environ.get("KB_REVIEW_MODEL") or review.DEFAULT_MODEL
+    today = today or date.today().isoformat()
+    click.echo(f"Reviewing {len(posts)} {platform} posts with {model} (today={today})"
+               + (f"; {len(errors)} empty/unreadable skipped" if errors else ""))
+
+    config: Config = ctx.obj["config"]
+    kb = _make_kb(config)
+    await kb.startup()
+    stored = await kb.existing_sources()
+
+    items, failures = await review.review_posts(
+        posts, kb._llm, model=model, batch_size=batch_size, stored=stored, today=today,
+        on_batch=lambda d, n: click.echo(f"  batch {d}/{n}"),
+    )
+    review.save_review(out_path, items, model=model, source=platform, file=file_path, today=today)
+    counts = Counter(i.verdict for i in items)
+    click.echo(f"\n✓ {len(items)} reviewed → {out_path}")
+    click.echo("  " + "  ".join(f"{k}: {counts.get(k, 0)}" for k in ("keep", "obsolete", "unsure")))
+    for c, n in Counter(i.category for i in items).most_common():
+        click.echo(f"    {c:<20} {n}")
+    if failures:
+        click.echo(f"  ! {len(failures)} posts not classified: {failures[0][1]}", err=True)
+    if html_path:
+        review.write_html(
+            html_path, items, title=f"{platform} saved posts — obsolete review",
+            meta=f"{len(items)} posts · model {model} · reference date {today} · source {file_path}",
+        )
+        click.echo(f"  review page → {html_path}")
+
+
+@cli.command("delete-reviewed")
+@click.option("--review", "review_path", required=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--verdict", "verdicts", multiple=True, default=["obsolete"], show_default=True,
+              type=click.Choice(["obsolete", "unsure", "keep"]))
+@click.option("--dry-run", is_flag=True, help="List what would be deleted")
+@click.option("--yes", is_flag=True, help="Do not ask for confirmation")
+@click.pass_context
+@async_command
+async def delete_reviewed(ctx: click.Context, review_path: str, verdicts: tuple[str, ...],
+                          dry_run: bool, yes: bool) -> None:
+    """Delete stored posts whose review verdict matches (default: obsolete)."""
+    from kb.importers import review
+
+    targets = {u for u, v in review.load_review(review_path).items() if v["verdict"] in verdicts}
+    config: Config = ctx.obj["config"]
+    kb = _make_kb(config)
+    await kb.startup()
+    docs = [d for d in kb.list() if d.source in targets]
+    click.echo(f"{len(targets)} posts marked {', '.join(verdicts)}; {len(docs)} are stored in the KB.")
+    if dry_run or not docs:
+        for d in docs[:20]:
+            click.echo(f"  - {d.document_id}  {d.title[:80]}")
+        return
+    if not yes:
+        click.confirm(f"Delete these {len(docs)} documents and their chunks?", abort=True)
+    for d in docs:
+        await kb.delete(d.document_id)
+    click.echo(f"✓ deleted {len(docs)} documents")

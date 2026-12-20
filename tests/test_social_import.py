@@ -124,10 +124,13 @@ def test_build_filter_month_range():
     assert build_filter(SearchFilters()) is None
 
 
-async def test_server_mode_creates_payload_indexes(config):
+async def test_server_mode_creates_payload_indexes(config, monkeypatch):
     from types import SimpleNamespace
 
+    import kb.store.qdrant as qstore
     from kb.store.qdrant import PAYLOAD_INDEXES, QdrantStore
+
+    monkeypatch.setattr(qstore, "AsyncQdrantClient", lambda **kw: None)  # no network
 
     created = []
 
