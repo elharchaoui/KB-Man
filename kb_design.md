@@ -212,7 +212,7 @@ If the dense embedding API call fails, raise immediately. Nothing is stored. No 
 
 Single store for both vector and keyword search. No server process required.
 
-- **Library:** `qdrant-client`
+- **Library:** `qdrant-client` (>= 1.20.1, embedded mode — no server)
 - **Persistence path:** `~/.kb/qdrant/`
 - **Two collections:** `parent_summaries`, `child_chunks`
 - Each collection holds both dense and sparse vectors per point
@@ -344,7 +344,7 @@ def is_converged(results, threshold=0.6):
 
 If ≥ 60% of results share the same `document_id` → converged, stop. If scattered → LLM reformulates and continues.
 
-A high-confidence early exit is applied before the convergence check: if the top result score ≥ 0.92, inject immediately without iterating.
+A high-confidence early exit is applied before the convergence check: if any result's dense cosine similarity ≥ 0.70, inject immediately without iterating.
 
 ### Query reformulation
 
@@ -356,7 +356,7 @@ The LLM uses the original query + all accumulated results so far as signal to pr
 |---|---|
 | Top-K (per collection per search) | 5 |
 | Candidate multiplier | ×3 |
-| Similarity threshold (vector) | 0.75 |
+| Similarity threshold (dense cosine; RRF score is used for ranking only) | 0.30 |
 | RRF constant k | 60 |
 | Max iterations | 3 |
 
@@ -406,6 +406,62 @@ This avoids injecting both a summary and its chunks (redundant), while ensuring 
 The agent has the full trace — queries used, convergence decisions, and all retrieved content — and reasons over everything to form its final response.
 
 ---
+
+## Saved-Post Import (X bookmarks, LinkedIn saved posts)
+
+`kb import x|linkedin --file <export.json>` stores saved social posts through
+the normal pipeline (`KnowledgeBase.add_document`: summary, auto-tags, chunks,
+dense + BM25). It never logs in: collection runs inside the owner's own
+signed-in browser tab.
+
+```
+signed-in tab ──(collector JS: slow scroll, read list)──▶ export JSON (~/.kb/imports/)
+export JSON ──(kb import x|linkedin --file)──▶ Markdown doc ──▶ Qdrant + BM25
+```
+
+1. Open https://x.com/i/bookmarks or https://www.linkedin.com/my-items/saved-posts/.
+2. Paste the collector into DevTools: `kb import script x | wl-copy` (or `linkedin`).
+   It scrolls at human pace (random 1.8–4.2 s steps, longer pauses every 20–25
+   steps), stops on a login wall or verification page, and saves
+   `kb-x-bookmarks.json` / `kb-linkedin-saved.json` via a browser download.
+   - X: reads the page's own Bookmarks API responses (full text of long posts,
+     expanded links, best-quality video URL), with a DOM fallback.
+   - LinkedIn: DOM; expands "…see more"; post date decoded from the activity id.
+3. `kb import x --file kb-x-bookmarks.json` (add `--dry-run` to preview).
+   Re-running only adds new posts (dedupe on canonical post URL = `source`).
+   A fatal API error (bad key, no credit) stops the run; just re-run later.
+
+Payload fields added for posts (summary point; scalar ones also on chunks):
+`type="post"`, `source=<post URL>`, `platform` (x|linkedin), `author`,
+`author_handle`, `author_search`, `posted_at`, `saved_at` (null: neither site
+exposes it), `imported_at`, `links`, `media`. Tags: `<platform>`,
+`<platform>-saved` + LLM auto-tags.
+
+Search filters: `kb search "query" --source x --author karpathy --since 2026-01-01 --until 2026-06-30 --type post`.
+`--since/--until` range over `posted_at`; `--imported-since/--imported-until` over `imported_at`.
+A bare date covers the whole day (until 2026-11-30 = through 23:59:59 UTC).
+With `qdrant_url` set (server mode), setup creates payload indexes: keyword on
+`platform`, `type`, `document_id`, `source`; datetime on `posted_at`, `imported_at`;
+prefix text on `author_search`. Embedded mode filters by scan (indexes are a no-op there).
+
+### Obsolete-content review
+
+`kb review-obsolete --source linkedin --file <export.json> --out <review.json> --html <review.html>`
+classifies each post with an LLM (default `anthropic/claude-haiku-5.5` via
+OpenRouter, override with `--model` or `$KB_REVIEW_MODEL`; batches of 20, 4 in
+parallel). Each post gets `verdict` (keep | obsolete | unsure), `category`,
+a one-line `reason`, and `stored` (already in the KB). The command changes
+nothing in the KB. The HTML page is self-contained and filterable.
+
+Acting on the verdicts:
+
+```
+kb delete-reviewed --review <review.json> --verdict obsolete --dry-run   # list
+kb delete-reviewed --review <review.json> --verdict obsolete             # asks to confirm
+kb import linkedin --file <export.json> --review <review.json> --skip-verdict obsolete [--skip-verdict unsure]
+```
+
+Export files hold personal data: keep them in `~/.kb/imports/`, never in the repo.
 
 ## Tool Interface
 
@@ -478,7 +534,7 @@ kb_list() → { document_id, title, source, type, tags, added_at }[]
   "child_chunk_size": 128,
   "top_k": 5,
   "candidate_multiplier": 3,
-  "similarity_threshold": 0.75,
+  "similarity_threshold": 0.30,
   "rrf_k": 60,
   "max_iterations": 3,
   "max_injected_tokens": 4000,
@@ -520,7 +576,7 @@ kb_list() → { document_id, title, source, type, tags, added_at }[]
 
 ### Phase 3 — Iterative retrieval
 - [ ] Metadata-based convergence heuristic (document_id clustering, no LLM)
-- [ ] High-confidence early exit (score ≥ 0.92)
+- [ ] High-confidence early exit (dense cosine ≥ 0.70)
 - [ ] LLM query reformulation on non-convergence
 - [ ] Iteration loop (max 3), accumulation, deduplication
 

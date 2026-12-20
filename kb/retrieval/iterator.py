@@ -3,7 +3,7 @@ from __future__ import annotations
 from openai import AsyncOpenAI
 
 from kb.config import Config
-from kb.models import IterationRecord, RetrievalOutput, ScoredResult
+from kb.models import IterationRecord, RetrievalOutput, ScoredResult, SearchFilters
 from kb.retrieval import convergence as conv
 from kb.retrieval import reformulator
 from kb.retrieval.searcher import Searcher
@@ -22,16 +22,16 @@ class IterativeRetriever:
         self._llm_model = llm_model
         self._config = config
 
-    async def retrieve(self, query: str) -> RetrievalOutput:
+    async def retrieve(self, query: str, filters: SearchFilters | None = None) -> RetrievalOutput:
         accumulated: list[ScoredResult] = []
         records: list[IterationRecord] = []
         current_query = query
 
         for i in range(1, self._config.max_iterations + 1):
-            results = await self._searcher.search(current_query)
+            results = await self._searcher.search(current_query, filters)
 
             # High-confidence early exit
-            if results and results[0].score >= self._config.high_confidence_threshold:
+            if results and max(r.similarity for r in results) >= self._config.high_confidence_threshold:
                 records.append(IterationRecord(
                     iteration=i,
                     query=current_query,
@@ -73,8 +73,10 @@ def _deduplicate(results: list[ScoredResult], threshold: float) -> list[ScoredRe
     seen_summaries: set[str] = set()
     deduped: list[ScoredResult] = []
 
+    # Rank by fused score; keep only results whose dense similarity clears
+    # the threshold (RRF scores have no absolute meaning).
     for r in sorted(results, key=lambda x: x.score, reverse=True):
-        if r.score < threshold:
+        if r.similarity < threshold:
             continue
         if r.level == "chunk":
             if r.point_id not in seen_chunks:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +14,7 @@ from kb.encoding.sparse import SparseEncoder
 from kb.ingest import chunker, detector, normalizer, summarizer, tagger
 from kb.ingest.fetcher import fetch_url
 from kb.injection import injector
-from kb.models import AddResult, DeleteResult, Document, RetrievalOutput
+from kb.models import AddResult, DeleteResult, Document, RetrievalOutput, SearchFilters
 from kb.retrieval.iterator import IterativeRetriever
 from kb.retrieval.searcher import Searcher
 from kb.store.qdrant import QdrantStore
@@ -21,6 +22,10 @@ from kb.store.qdrant import QdrantStore
 _enc = tiktoken.get_encoding("cl100k_base")
 
 _INTENT_SKIP_TOKENS = 5
+
+
+async def _identity(value: str) -> str:
+    return value
 
 
 class KnowledgeBase:
@@ -100,20 +105,53 @@ class KnowledgeBase:
         else:
             normalized = raw_text
 
+        return await self.add_document(
+            markdown=normalized,
+            title=title,
+            source=input if input_type == "url" else "user",
+            doc_type=input_type,
+            tags=tags,
+            fetched_at=fetched_at,
+        )
+
+    async def add_document(
+        self,
+        markdown: str,
+        title: str,
+        source: str,
+        doc_type: str,
+        tags: list[str] | None = None,
+        metadata: dict | None = None,
+        fetched_at: datetime | None = None,
+    ) -> AddResult:
+        """Store already-normalized Markdown (summary, tags, chunks, vectors).
+
+        `metadata` is merged into every point payload (summary and chunks) so
+        searches can filter on it. List values are kept on the summary only.
+        """
+        tags = tags or []
+        metadata = metadata or {}
+        # Posts are short: the post itself is a better summary than an LLM paraphrase.
+        llm_type = "text" if doc_type == "post" else doc_type
+        if doc_type == "post" and len(_enc.encode(markdown)) <= self._config.normalization_skip_threshold:
+            summary_coro = _identity(markdown)
+        else:
+            summary_coro = summarizer.summarize(markdown, llm_type, self._llm, self._llm_model)
+
         # Summary + auto-tags run concurrently (one fewer serial LLM round-trip)
-        import asyncio as _asyncio
-        summary_text, auto_tags = await _asyncio.gather(
-            summarizer.summarize(normalized, input_type, self._llm, self._llm_model),
-            tagger.suggest_tags(normalized, input_type, self._llm, self._llm_model),
+        summary_text, auto_tags = await asyncio.gather(
+            summary_coro,
+            tagger.suggest_tags(markdown, llm_type, self._llm, self._llm_model),
         )
 
         # Merge: user-provided tags first, then auto-tags (no duplicates)
         all_tags = list(dict.fromkeys(tags + [t for t in auto_tags if t not in tags]))
 
-        chunks = chunker.chunk(normalized, input_type, self._config)  # list[(text, header)]
+        chunks = chunker.chunk(markdown, llm_type, self._config)  # list[(text, header)]
 
         document_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        scalar_meta = {k: v for k, v in metadata.items() if not isinstance(v, (list, dict))}
 
         # Encode summary
         summary_dense = await self._dense.encode(summary_text)
@@ -121,16 +159,22 @@ class KnowledgeBase:
         self._sparse_summaries.add(document_id, summary_text)
 
         summary_payload = {
+            **metadata,
             "document_id": document_id,
             "title": title,
-            "source": input if input_type == "url" else "user",
-            "type": input_type,
+            "source": source,
+            "type": doc_type,
             "tags": all_tags,
             "added_at": now,
             "text": summary_text,
         }
         if fetched_at:
             summary_payload["fetched_at"] = fetched_at.isoformat()
+
+        # Encode chunks before writing anything, so a network error during
+        # embedding cannot leave a summary stored without its chunks.
+        chunk_texts = [text for text, _ in chunks]
+        chunk_dense_vecs = await self._dense.encode_batch(chunk_texts)
 
         await self._store.upsert_summary(
             document_id=document_id,
@@ -139,20 +183,18 @@ class KnowledgeBase:
             sparse_values=summary_sparse.values,
             payload=summary_payload,
         )
-
-        # Encode and store chunks
-        chunk_texts = [text for text, _ in chunks]
-        chunk_dense_vecs = await self._dense.encode_batch(chunk_texts)
         chunk_points = []
         for idx, ((chunk_text, chunk_header), dense_vec) in enumerate(zip(chunks, chunk_dense_vecs)):
             chunk_id = str(uuid.uuid4())
             sparse_vec = self._sparse_chunks.encode(chunk_text)
             self._sparse_chunks.add(chunk_id, chunk_text)
             payload = {
+                **scalar_meta,
                 "document_id": document_id,
                 "chunk_index": idx,
-                "source": input if input_type == "url" else "user",
-                "type": input_type,
+                "title": title,
+                "source": source,
+                "type": doc_type,
                 "added_at": now,
                 "text": chunk_text,
             }
@@ -166,13 +208,19 @@ class KnowledgeBase:
                 "payload": payload,
             })
 
-        await self._store.upsert_chunks(chunk_points)
+        try:
+            await self._store.upsert_chunks(chunk_points)
+        except Exception:
+            # Roll back so a re-run (which dedupes on source) retries this doc.
+            await self._store.delete_by_document_id(document_id)
+            self._sparse_summaries.remove(document_id)
+            raise
 
         doc = Document(
             document_id=document_id,
             title=title,
-            source=input if input_type == "url" else "user",
-            type=input_type,
+            source=source,
+            type=doc_type,
             tags=all_tags,
             added_at=datetime.fromisoformat(now),
             fetched_at=fetched_at,
@@ -182,20 +230,29 @@ class KnowledgeBase:
         return AddResult(
             document_id=document_id,
             title=title,
-            type=input_type,
+            type=doc_type,
             parent_stored=1,
             child_chunks_stored=len(chunks),
             auto_tags=auto_tags,
         )
 
-    async def search(self, query: str, k: int | None = None) -> RetrievalOutput:
+    async def existing_sources(self) -> set[str]:
+        """All `source` values in the KB (URLs or "user"). Used for import dedupe."""
+        return {d.source for d in self._documents.values()}
+
+    async def search(
+        self,
+        query: str,
+        k: int | None = None,
+        filters: SearchFilters | None = None,
+    ) -> RetrievalOutput:
+        original_top_k = self._config.top_k
         if k is not None:
-            original_top_k = self._config.top_k
             self._config.top_k = k
-        output = await self._retriever.retrieve(query)
-        if k is not None:
+        try:
+            return await self._retriever.retrieve(query, filters=filters)
+        finally:
             self._config.top_k = original_top_k
-        return output
 
     async def delete(self, document_id: str) -> DeleteResult:
         deleted_s, deleted_c = await self._store.delete_by_document_id(document_id)

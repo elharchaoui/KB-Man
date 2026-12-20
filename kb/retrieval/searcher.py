@@ -3,7 +3,7 @@ from __future__ import annotations
 from kb.config import Config
 from kb.encoding.dense import DenseEncoder
 from kb.encoding.sparse import SparseEncoder
-from kb.models import ScoredResult
+from kb.models import ScoredResult, SearchFilters
 from kb.store.qdrant import QdrantStore, COLLECTION_SUMMARIES, COLLECTION_CHUNKS
 
 
@@ -22,7 +22,7 @@ class Searcher:
         self._sparse_chunks = sparse_chunks
         self._config = config
 
-    async def search(self, query: str) -> list[ScoredResult]:
+    async def search(self, query: str, filters: SearchFilters | None = None) -> list[ScoredResult]:
         k = self._config.top_k
         candidate_limit = k * self._config.candidate_multiplier
 
@@ -35,12 +35,12 @@ class Searcher:
             self._store.hybrid_query(
                 COLLECTION_SUMMARIES, dense_vec,
                 sparse_s.indices, sparse_s.values,
-                limit=k, candidate_limit=candidate_limit,
+                limit=k, candidate_limit=candidate_limit, filters=filters,
             ),
             self._store.hybrid_query(
                 COLLECTION_CHUNKS, dense_vec,
                 sparse_c.indices, sparse_c.values,
-                limit=k, candidate_limit=candidate_limit,
+                limit=k, candidate_limit=candidate_limit, filters=filters,
             ),
         )
 

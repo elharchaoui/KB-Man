@@ -1,33 +1,105 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
+    DatetimeRange,
     Distance,
     FieldCondition,
     Filter,
     FusionQuery,
     Fusion,
+    MatchText,
     MatchValue,
+    PayloadSchemaType,
     PointStruct,
     Prefetch,
     SparseVector,
     SparseVectorParams,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
     VectorParams,
 )
 
 from kb.config import Config
-from kb.models import ScoredResult
+from kb.models import ScoredResult, SearchFilters
 
 COLLECTION_SUMMARIES = "parent_summaries"
 COLLECTION_CHUNKS = "child_chunks"
 
 
+def _dense_of(vector) -> list[float] | None:
+    if isinstance(vector, dict):
+        return vector.get("dense")
+    return vector
+
+
+def _cosine(a: list[float], b: list[float] | None) -> float:
+    if not b:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _day_bound(value: str, end: bool) -> str:
+    """Accept YYYY-MM-DD or full ISO; widen a bare date to the whole day."""
+    if len(value) == 10:
+        return f"{value}T23:59:59.999999+00:00" if end else f"{value}T00:00:00+00:00"
+    return value
+
+
+def build_filter(filters: SearchFilters | None) -> Filter | None:
+    """Translate SearchFilters into a Qdrant payload filter (None if empty)."""
+    if filters is None or filters.is_empty():
+        return None
+    must: list = []
+    if filters.platform:
+        must.append(FieldCondition(key="platform", match=MatchValue(value=filters.platform)))
+    if filters.type:
+        must.append(FieldCondition(key="type", match=MatchValue(value=filters.type)))
+    if filters.author:
+        must.append(FieldCondition(
+            key="author_search", match=MatchText(text=filters.author.lower().lstrip("@")),
+        ))
+    for key, lo, hi in (
+        ("posted_at", filters.since, filters.until),
+        ("imported_at", filters.imported_since, filters.imported_until),
+    ):
+        if lo or hi:
+            must.append(FieldCondition(key=key, range=DatetimeRange(
+                gte=_day_bound(lo, end=False) if lo else None,
+                lte=_day_bound(hi, end=True) if hi else None,
+            )))
+    return Filter(must=must)
+
+
+# Payload indexes for filterable fields. Only a Qdrant server uses them; the
+# embedded (path) mode filters by scanning and warns if asked to index.
+PAYLOAD_INDEXES = {
+    "platform": PayloadSchemaType.KEYWORD,
+    "type": PayloadSchemaType.KEYWORD,
+    "document_id": PayloadSchemaType.KEYWORD,
+    "source": PayloadSchemaType.KEYWORD,
+    "posted_at": PayloadSchemaType.DATETIME,
+    "imported_at": PayloadSchemaType.DATETIME,
+    "author_search": TextIndexParams(
+        type=TextIndexType.TEXT, tokenizer=TokenizerType.PREFIX, lowercase=True,
+    ),
+}
+
+
 class QdrantStore:
     def __init__(self, config: Config) -> None:
-        path = str(Path(config.qdrant_path).expanduser())
-        self._client = AsyncQdrantClient(path=path)
+        self._remote = bool(config.qdrant_url)
+        if self._remote:
+            self._client = AsyncQdrantClient(url=config.qdrant_url)
+        else:
+            self._client = AsyncQdrantClient(path=str(Path(config.qdrant_path).expanduser()))
         self._config = config
 
     async def setup(self) -> None:
@@ -44,6 +116,16 @@ class QdrantStore:
                     )},
                     sparse_vectors_config={"sparse": SparseVectorParams()},
                 )
+        if self._remote:
+            await self._ensure_indexes()
+
+    async def _ensure_indexes(self) -> None:
+        for name in (COLLECTION_SUMMARIES, COLLECTION_CHUNKS):
+            info = await self._client.get_collection(name)
+            have = set((info.payload_schema or {}).keys())
+            for field_name, schema in PAYLOAD_INDEXES.items():
+                if field_name not in have:
+                    await self._client.create_payload_index(name, field_name, field_schema=schema)
 
     # ------------------------------------------------------------------
     # Write
@@ -119,20 +201,25 @@ class QdrantStore:
         sparse_values: list[float],
         limit: int,
         candidate_limit: int,
+        filters: SearchFilters | None = None,
     ) -> list[ScoredResult]:
+        qfilter = build_filter(filters)
         results = await self._client.query_points(
             collection_name=collection,
             prefetch=[
-                Prefetch(query=dense, using="dense", limit=candidate_limit),
+                Prefetch(query=dense, using="dense", limit=candidate_limit, filter=qfilter),
                 Prefetch(
                     query=SparseVector(indices=sparse_indices, values=sparse_values),
                     using="sparse",
                     limit=candidate_limit,
+                    filter=qfilter,
                 ),
             ],
             query=FusionQuery(fusion=Fusion.RRF),
+            query_filter=qfilter,
             limit=limit,
             with_payload=True,
+            with_vectors=["dense"],
         )
         level = "summary" if collection == COLLECTION_SUMMARIES else "chunk"
         return [
@@ -143,6 +230,7 @@ class QdrantStore:
                 score=r.score,
                 text=r.payload.get("text", ""),
                 payload=r.payload,
+                similarity=_cosine(dense, _dense_of(r.vector)),
             )
             for r in results.points
         ]

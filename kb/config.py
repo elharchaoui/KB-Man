@@ -9,6 +9,7 @@ from pathlib import Path
 class Config:
     # Storage
     qdrant_path: str = "~/.kb/qdrant"
+    qdrant_url: str | None = None  # e.g. "http://localhost:6333"; overrides qdrant_path
 
     # Chunking
     child_chunk_size: int = 128
@@ -17,8 +18,11 @@ class Config:
     # Retrieval
     top_k: int = 5
     candidate_multiplier: int = 3
-    similarity_threshold: float = 0.75
-    high_confidence_threshold: float = 0.92
+    # Both thresholds compare against dense cosine similarity (not the RRF
+    # score, whose scale depends only on rank). text-embedding-3-small:
+    # related ≈ 0.32–0.6, unrelated ≈ 0.15–0.26.
+    similarity_threshold: float = 0.30
+    high_confidence_threshold: float = 0.70
     convergence_ratio: float = 0.6
     rrf_k: int = 60
     max_iterations: int = 3
