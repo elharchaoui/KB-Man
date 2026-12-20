@@ -31,7 +31,7 @@ class IterativeRetriever:
             results = await self._searcher.search(current_query, filters)
 
             # High-confidence early exit
-            if results and results[0].score >= self._config.high_confidence_threshold:
+            if results and max(r.similarity for r in results) >= self._config.high_confidence_threshold:
                 records.append(IterationRecord(
                     iteration=i,
                     query=current_query,
@@ -73,8 +73,10 @@ def _deduplicate(results: list[ScoredResult], threshold: float) -> list[ScoredRe
     seen_summaries: set[str] = set()
     deduped: list[ScoredResult] = []
 
+    # Rank by fused score; keep only results whose dense similarity clears
+    # the threshold (RRF scores have no absolute meaning).
     for r in sorted(results, key=lambda x: x.score, reverse=True):
-        if r.score < threshold:
+        if r.similarity < threshold:
             continue
         if r.level == "chunk":
             if r.point_id not in seen_chunks:

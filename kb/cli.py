@@ -160,14 +160,15 @@ async def search(
         click.echo(f"  [{rec.iteration}] {rec.query!r} → {status}")
     click.echo(f"{'─' * 60}\n")
 
+    titles = {d.document_id: d.title for d in kb.list()}
     for i, r in enumerate(output.final_results, 1):
-        title = r.payload.get("title", "untitled")
+        title = r.payload.get("title") or titles.get(r.document_id, "untitled")
         source = r.payload.get("source", "user")
         level_color = "cyan" if r.level == "summary" else "blue"
         click.echo(
             f"{i}. {click.style(title, bold=True)} "
             f"[{click.style(r.level, fg=level_color)}] "
-            f"score={r.score:.3f}"
+            f"similarity={r.similarity:.2f} rrf={r.score:.3f}"
         )
         click.echo(f"   source: {source}")
         if r.payload.get("platform"):

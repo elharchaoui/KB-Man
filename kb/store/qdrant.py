@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from qdrant_client import AsyncQdrantClient
@@ -28,6 +29,21 @@ from kb.models import ScoredResult, SearchFilters
 
 COLLECTION_SUMMARIES = "parent_summaries"
 COLLECTION_CHUNKS = "child_chunks"
+
+
+def _dense_of(vector) -> list[float] | None:
+    if isinstance(vector, dict):
+        return vector.get("dense")
+    return vector
+
+
+def _cosine(a: list[float], b: list[float] | None) -> float:
+    if not b:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
 
 
 def _day_bound(value: str, end: bool) -> str:
@@ -203,6 +219,7 @@ class QdrantStore:
             query_filter=qfilter,
             limit=limit,
             with_payload=True,
+            with_vectors=["dense"],
         )
         level = "summary" if collection == COLLECTION_SUMMARIES else "chunk"
         return [
@@ -213,6 +230,7 @@ class QdrantStore:
                 score=r.score,
                 text=r.payload.get("text", ""),
                 payload=r.payload,
+                similarity=_cosine(dense, _dense_of(r.vector)),
             )
             for r in results.points
         ]

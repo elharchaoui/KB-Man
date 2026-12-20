@@ -148,3 +148,25 @@ async def test_server_mode_creates_payload_indexes(config):
     await store.setup()
     expected = {(c, f) for c in ("parent_summaries", "child_chunks") for f in PAYLOAD_INDEXES if f != "type"}
     assert set(created) == expected
+
+
+async def test_threshold_applies_to_dense_similarity(kb, x_export):
+    posts, _ = social.load_export(x_export, "x")
+    await social.import_posts(kb, posts, "x")
+    out = await kb.search("sourdough bread cold proof")
+    assert out.final_results
+    best = max(out.final_results, key=lambda r: r.similarity)
+    assert 0.0 < best.similarity <= 1.0 + 1e-9
+    assert best.payload["author_handle"] == "@bob"
+    # The RRF score is rank-based; the threshold must not depend on it.
+    kb._config.similarity_threshold = best.similarity + 1e-6
+    out = await kb.search("sourdough bread cold proof")
+    assert all(r.similarity >= kb._config.similarity_threshold for r in out.final_results)
+    assert best.document_id not in {r.document_id for r in out.final_results if r.level == "summary"}
+
+
+def test_default_thresholds_fit_cosine_scale():
+    from kb.config import Config
+
+    c = Config()
+    assert 0.2 <= c.similarity_threshold <= 0.4 < c.high_confidence_threshold <= 0.9

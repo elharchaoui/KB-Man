@@ -405,7 +405,7 @@ class Benchmark:
                 output: RetrievalOutput = await self.kb.search(q["query"], k=5)
                 elapsed = time.perf_counter() - t0
 
-                scores = [r.score for r in output.final_results]
+                scores = [r.similarity for r in output.final_results]
                 iterations = len(output.iterations)
                 converged = output.iterations[-1].converged if output.iterations else False
                 precision = _compute_precision(output, q["relevant_tags"], self._doc_tags)
@@ -655,34 +655,35 @@ async def main(skip_ingest: bool, qdrant_path: Optional[str]) -> None:
     # Show how many raw results exist before threshold filtering
     print(_bold("\n  Threshold sensitivity probe (raw searcher, before dedup+threshold)"))
     from kb.retrieval.searcher import Searcher as _S
-    thresholds = [0.75, 0.60, 0.50]
+    default_thr = Config().similarity_threshold
+    thresholds = [0.40, default_thr, 0.20]
     for thr in thresholds:
         cfg.similarity_threshold = thr
         hits = 0
         for q in QUERIES:
             raw = await kb._retriever._searcher.search(q["query"])
-            kept = [r for r in raw if r.score >= thr]
+            kept = [r for r in raw if r.similarity >= thr]
             if kept:
                 hits += 1
-        cfg.similarity_threshold = 0.75  # restore
+        cfg.similarity_threshold = default_thr  # restore
         print(f"    threshold={thr:.2f} → {hits}/{len(QUERIES)} queries return ≥1 result")
 
-    # Run queries at default threshold (0.75), then at 0.55 so both are visible
-    print(_bold("  Benchmark run A — default threshold (0.75)"))
-    cfg.similarity_threshold = 0.75
+    # Run queries at the default threshold, then at a looser one (cosine scale)
+    print(_bold(f"  Benchmark run A — default threshold ({default_thr:.2f})"))
+    cfg.similarity_threshold = default_thr
     await bench.run_queries(QUERIES)
 
-    print(_bold("  Benchmark run B — adjusted threshold (0.55)"))
-    cfg.similarity_threshold = 0.55
+    print(_bold("  Benchmark run B — adjusted threshold (0.20)"))
+    cfg.similarity_threshold = 0.20
     bench_b = Benchmark(kb)
     bench_b._doc_tags = bench._doc_tags
     await bench_b.run_queries(QUERIES)
 
-    cfg.similarity_threshold = 0.75  # restore
+    cfg.similarity_threshold = default_thr  # restore
 
-    print(_bold("\n══ RUN A (threshold=0.75) ══"))
+    print(_bold(f"\n══ RUN A (threshold={default_thr:.2f}) ══"))
     bench.print_dashboard()
-    print(_bold("\n══ RUN B (threshold=0.55) ══"))
+    print(_bold("\n══ RUN B (threshold=0.20) ══"))
     bench_b.print_dashboard()
 
 

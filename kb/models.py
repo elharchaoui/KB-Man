@@ -21,9 +21,10 @@ class ScoredResult:
     point_id: str
     document_id: str
     level: Literal["summary", "chunk"]
-    score: float
+    score: float                 # RRF fusion score: ranking only (scale depends on rank)
     text: str
     payload: dict
+    similarity: float = 0.0      # dense cosine vs. the query: thresholds apply to this
 
 
 @dataclass

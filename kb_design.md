@@ -344,7 +344,7 @@ def is_converged(results, threshold=0.6):
 
 If ≥ 60% of results share the same `document_id` → converged, stop. If scattered → LLM reformulates and continues.
 
-A high-confidence early exit is applied before the convergence check: if the top result score ≥ 0.92, inject immediately without iterating.
+A high-confidence early exit is applied before the convergence check: if any result's dense cosine similarity ≥ 0.70, inject immediately without iterating.
 
 ### Query reformulation
 
@@ -356,7 +356,7 @@ The LLM uses the original query + all accumulated results so far as signal to pr
 |---|---|
 | Top-K (per collection per search) | 5 |
 | Candidate multiplier | ×3 |
-| Similarity threshold (vector) | 0.75 |
+| Similarity threshold (dense cosine; RRF score is used for ranking only) | 0.30 |
 | RRF constant k | 60 |
 | Max iterations | 3 |
 
@@ -517,7 +517,7 @@ kb_list() → { document_id, title, source, type, tags, added_at }[]
   "child_chunk_size": 128,
   "top_k": 5,
   "candidate_multiplier": 3,
-  "similarity_threshold": 0.75,
+  "similarity_threshold": 0.30,
   "rrf_k": 60,
   "max_iterations": 3,
   "max_injected_tokens": 4000,
@@ -559,7 +559,7 @@ kb_list() → { document_id, title, source, type, tags, added_at }[]
 
 ### Phase 3 — Iterative retrieval
 - [ ] Metadata-based convergence heuristic (document_id clustering, no LLM)
-- [ ] High-confidence early exit (score ≥ 0.92)
+- [ ] High-confidence early exit (dense cosine ≥ 0.70)
 - [ ] LLM query reformulation on non-convergence
 - [ ] Iteration loop (max 3), accumulation, deduplication
 
