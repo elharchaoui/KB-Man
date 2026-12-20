@@ -171,6 +171,11 @@ class KnowledgeBase:
         if fetched_at:
             summary_payload["fetched_at"] = fetched_at.isoformat()
 
+        # Encode chunks before writing anything, so a network error during
+        # embedding cannot leave a summary stored without its chunks.
+        chunk_texts = [text for text, _ in chunks]
+        chunk_dense_vecs = await self._dense.encode_batch(chunk_texts)
+
         await self._store.upsert_summary(
             document_id=document_id,
             dense=summary_dense,
@@ -178,10 +183,6 @@ class KnowledgeBase:
             sparse_values=summary_sparse.values,
             payload=summary_payload,
         )
-
-        # Encode and store chunks
-        chunk_texts = [text for text, _ in chunks]
-        chunk_dense_vecs = await self._dense.encode_batch(chunk_texts)
         chunk_points = []
         for idx, ((chunk_text, chunk_header), dense_vec) in enumerate(zip(chunks, chunk_dense_vecs)):
             chunk_id = str(uuid.uuid4())
@@ -207,7 +208,13 @@ class KnowledgeBase:
                 "payload": payload,
             })
 
-        await self._store.upsert_chunks(chunk_points)
+        try:
+            await self._store.upsert_chunks(chunk_points)
+        except Exception:
+            # Roll back so a re-run (which dedupes on source) retries this doc.
+            await self._store.delete_by_document_id(document_id)
+            self._sparse_summaries.remove(document_id)
+            raise
 
         doc = Document(
             document_id=document_id,

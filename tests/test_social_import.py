@@ -173,3 +173,31 @@ def test_default_thresholds_fit_cosine_scale():
 
     c = Config()
     assert 0.2 <= c.similarity_threshold <= 0.4 < c.high_confidence_threshold <= 0.9
+
+
+async def test_failed_document_leaves_nothing_stored(kb, x_export, monkeypatch):
+    posts, _ = social.load_export(x_export, "x")
+    orig = kb._store.upsert_chunks
+
+    async def broken(points):
+        raise ConnectionError("network down")
+
+    monkeypatch.setattr(kb._store, "upsert_chunks", broken)
+    report = await social.import_posts(kb, posts, "x")
+    assert report.added == 0 and len(report.failed) == 2
+    assert (await kb._store.collection_stats())["summaries"] == 0
+
+    calls = 0
+
+    async def flaky_embed(texts):
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # summary embedded, chunk embedding fails
+            raise ConnectionError("network down")
+        return await type(kb._dense).encode_batch(kb._dense, texts)
+
+    monkeypatch.setattr(kb._store, "upsert_chunks", orig)
+    monkeypatch.setattr(kb._dense, "encode_batch", flaky_embed)
+    report = await social.import_posts(kb, posts[:1], "x")
+    assert report.added == 0
+    assert (await kb._store.collection_stats())["summaries"] == 0
