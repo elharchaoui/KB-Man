@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from kb import KnowledgeBase
 from kb.config import Config
 from kb.injection import injector
+from kb.models import SearchFilters
 
 
 def _load_dotenv() -> None:
@@ -115,16 +116,26 @@ async def add(ctx: click.Context, input: str, tags: tuple[str, ...]) -> None:
 @click.argument("query")
 @click.option("--k", default=5, show_default=True, help="Number of results")
 @click.option("--raw", is_flag=True, help="Print raw injection context instead of formatted output")
+@click.option("--source", "platform", type=click.Choice(["x", "linkedin"]), help="Only imported posts from this site")
+@click.option("--author", help="Only posts whose author name or handle contains this text")
+@click.option("--type", "doc_type", type=click.Choice(["url", "text", "code", "post"]), help="Only this document type")
+@click.option("--since", help="Only posts published on/after this date (YYYY-MM-DD)")
+@click.option("--until", help="Only posts published on/before this date (YYYY-MM-DD)")
 @click.pass_context
 @async_command
-async def search(ctx: click.Context, query: str, k: int, raw: bool) -> None:
+async def search(
+    ctx: click.Context, query: str, k: int, raw: bool,
+    platform: str | None, author: str | None, doc_type: str | None,
+    since: str | None, until: str | None,
+) -> None:
     """Search the knowledge base."""
     config: Config = ctx.obj["config"]
     kb = _make_kb(config)
     await kb.startup()
 
+    filters = SearchFilters(platform=platform, author=author, type=doc_type, since=since, until=until)
     click.echo(f"Searching: {query!r}\n")
-    output = await kb.search(query, k=k)
+    output = await kb.search(query, k=k, filters=None if filters.is_empty() else filters)
 
     if not output.final_results:
         click.echo("No results above threshold.")
@@ -153,6 +164,10 @@ async def search(ctx: click.Context, query: str, k: int, raw: bool) -> None:
             f"score={r.score:.3f}"
         )
         click.echo(f"   source: {source}")
+        if r.payload.get("platform"):
+            who = r.payload.get("author") or r.payload.get("author_handle") or "?"
+            when = (r.payload.get("posted_at") or "")[:10] or "?"
+            click.echo(f"   post  : {r.payload['platform']} · {who} {r.payload.get('author_handle', '')} · {when}")
         click.echo(f"   doc_id: {r.document_id}")
         if r.level == "chunk" and r.payload.get("chunk_header"):
             click.echo(f"   section: {r.payload['chunk_header']}")
@@ -221,3 +236,81 @@ async def stats(ctx: click.Context) -> None:
     click.echo(f"Summaries : {s['summaries']}")
     click.echo(f"Chunks    : {s['chunks']}")
     click.echo(f"Store     : {Path(config.qdrant_path).expanduser()}")
+
+
+# ---------------------------------------------------------------------------
+# Import saved social posts
+# ---------------------------------------------------------------------------
+
+@cli.group("import")
+def import_group() -> None:
+    """Import saved posts (X bookmarks, LinkedIn saved posts).
+
+    \b
+    1. Open the saved list in your signed-in browser:
+         X:        https://x.com/i/bookmarks
+         LinkedIn: https://www.linkedin.com/my-items/saved-posts/
+    2. Run the collector script in that tab (DevTools console):
+         kb import script x | wl-copy      (or: linkedin)
+       It scrolls slowly to the end and saves kb-<site>-*.json.
+    3. Ingest the file (re-running only adds new posts):
+         kb import x --file ~/Downloads/kb-x-bookmarks.json
+    """
+
+
+def _import_command(platform: str):
+    @click.option("--file", "file_path", required=True, type=click.Path(exists=True, dir_okay=False),
+                  help="JSON export written by the collector script")
+    @click.option("--tags", "-t", multiple=True, help="Extra tags for every imported post")
+    @click.option("--dry-run", is_flag=True, help="Parse and dedupe only; store nothing")
+    @click.pass_context
+    @async_command
+    async def command(ctx: click.Context, file_path: str, tags: tuple[str, ...], dry_run: bool) -> None:
+        from kb.importers import social
+
+        posts, errors = social.load_export(file_path, platform)  # type: ignore[arg-type]
+        click.echo(f"{len(posts)} {platform} posts in {file_path}"
+                   + (f" ({len(errors)} unreadable)" if errors else ""))
+        for e in errors:
+            click.echo(f"  ! {e}", err=True)
+
+        config: Config = ctx.obj["config"]
+        kb = _make_kb(config)
+        await kb.startup()
+
+        if dry_run:
+            existing = await kb.existing_sources()
+            new = [p for p in posts if p.url not in existing]
+            click.echo(f"new: {len(new)}  already in KB: {len(posts) - len(new)}")
+            return
+
+        def progress(i: int, post, status: str) -> None:
+            mark = {"added": "+", "skip": "=", "failed": "!"}[status]
+            click.echo(f"  [{i + 1}/{len(posts)}] {mark} {post.url}")
+
+        report = await social.import_posts(kb, posts, platform, list(tags), on_progress=progress)  # type: ignore[arg-type]
+        click.echo(
+            f"\n✓ {platform}: added {report.added}, already present {report.skipped_existing}, "
+            f"failed {len(report.failed)}"
+        )
+        for url, err in report.failed:
+            click.echo(f"  ! {url}: {err}", err=True)
+        if report.failed:
+            sys.exit(2)
+
+    command.__doc__ = f"Import a {platform} export file into the KB (dedupes on post URL)."
+    return command
+
+
+import_group.command("x")(_import_command("x"))
+import_group.command("linkedin")(_import_command("linkedin"))
+
+
+@import_group.command("script")
+@click.argument("site", type=click.Choice(["x", "linkedin"]))
+def import_script(site: str) -> None:
+    """Print the browser collector script for SITE (run it in the saved-posts tab)."""
+    from kb.importers import social
+
+    click.echo(f"// Open {social.START_URLS[site]} first.", err=True)
+    click.echo(social.COLLECTORS[site].read_text())

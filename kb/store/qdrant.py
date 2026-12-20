@@ -4,11 +4,13 @@ from pathlib import Path
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
+    DatetimeRange,
     Distance,
     FieldCondition,
     Filter,
     FusionQuery,
     Fusion,
+    MatchText,
     MatchValue,
     PointStruct,
     Prefetch,
@@ -18,10 +20,38 @@ from qdrant_client.models import (
 )
 
 from kb.config import Config
-from kb.models import ScoredResult
+from kb.models import ScoredResult, SearchFilters
 
 COLLECTION_SUMMARIES = "parent_summaries"
 COLLECTION_CHUNKS = "child_chunks"
+
+
+def _day_bound(value: str, end: bool) -> str:
+    """Accept YYYY-MM-DD or full ISO; widen a bare date to the whole day."""
+    if len(value) == 10:
+        return f"{value}T23:59:59.999999+00:00" if end else f"{value}T00:00:00+00:00"
+    return value
+
+
+def build_filter(filters: SearchFilters | None) -> Filter | None:
+    """Translate SearchFilters into a Qdrant payload filter (None if empty)."""
+    if filters is None or filters.is_empty():
+        return None
+    must: list = []
+    if filters.platform:
+        must.append(FieldCondition(key="platform", match=MatchValue(value=filters.platform)))
+    if filters.type:
+        must.append(FieldCondition(key="type", match=MatchValue(value=filters.type)))
+    if filters.author:
+        must.append(FieldCondition(
+            key="author_search", match=MatchText(text=filters.author.lower().lstrip("@")),
+        ))
+    if filters.since or filters.until:
+        must.append(FieldCondition(key="posted_at", range=DatetimeRange(
+            gte=_day_bound(filters.since, end=False) if filters.since else None,
+            lte=_day_bound(filters.until, end=True) if filters.until else None,
+        )))
+    return Filter(must=must)
 
 
 class QdrantStore:
@@ -119,18 +149,22 @@ class QdrantStore:
         sparse_values: list[float],
         limit: int,
         candidate_limit: int,
+        filters: SearchFilters | None = None,
     ) -> list[ScoredResult]:
+        qfilter = build_filter(filters)
         results = await self._client.query_points(
             collection_name=collection,
             prefetch=[
-                Prefetch(query=dense, using="dense", limit=candidate_limit),
+                Prefetch(query=dense, using="dense", limit=candidate_limit, filter=qfilter),
                 Prefetch(
                     query=SparseVector(indices=sparse_indices, values=sparse_values),
                     using="sparse",
                     limit=candidate_limit,
+                    filter=qfilter,
                 ),
             ],
             query=FusionQuery(fusion=Fusion.RRF),
+            query_filter=qfilter,
             limit=limit,
             with_payload=True,
         )
