@@ -212,7 +212,7 @@ If the dense embedding API call fails, raise immediately. Nothing is stored. No 
 
 Single store for both vector and keyword search. No server process required.
 
-- **Library:** `qdrant-client`
+- **Library:** `qdrant-client` (>= 1.20.1, embedded mode — no server)
 - **Persistence path:** `~/.kb/qdrant/`
 - **Two collections:** `parent_summaries`, `child_chunks`
 - Each collection holds both dense and sparse vectors per point
@@ -406,6 +406,40 @@ This avoids injecting both a summary and its chunks (redundant), while ensuring 
 The agent has the full trace — queries used, convergence decisions, and all retrieved content — and reasons over everything to form its final response.
 
 ---
+
+## Saved-Post Import (X bookmarks, LinkedIn saved posts)
+
+`kb import x|linkedin --file <export.json>` stores saved social posts through
+the normal pipeline (`KnowledgeBase.add_document`: summary, auto-tags, chunks,
+dense + BM25). It never logs in: collection runs inside the owner's own
+signed-in browser tab.
+
+```
+signed-in tab ──(collector JS: slow scroll, read list)──▶ export JSON (~/.kb/imports/)
+export JSON ──(kb import x|linkedin --file)──▶ Markdown doc ──▶ Qdrant + BM25
+```
+
+1. Open https://x.com/i/bookmarks or https://www.linkedin.com/my-items/saved-posts/.
+2. Paste the collector into DevTools: `kb import script x | wl-copy` (or `linkedin`).
+   It scrolls at human pace (random 1.8–4.2 s steps, longer pauses every 20–25
+   steps), stops on a login wall or verification page, and saves
+   `kb-x-bookmarks.json` / `kb-linkedin-saved.json` via a browser download.
+   - X: reads the page's own Bookmarks API responses (full text of long posts,
+     expanded links, best-quality video URL), with a DOM fallback.
+   - LinkedIn: DOM; expands "…see more"; post date decoded from the activity id.
+3. `kb import x --file kb-x-bookmarks.json` (add `--dry-run` to preview).
+   Re-running only adds new posts (dedupe on canonical post URL = `source`).
+   A fatal API error (bad key, no credit) stops the run; just re-run later.
+
+Payload fields added for posts (summary point; scalar ones also on chunks):
+`type="post"`, `source=<post URL>`, `platform` (x|linkedin), `author`,
+`author_handle`, `author_search`, `posted_at`, `saved_at` (null: neither site
+exposes it), `imported_at`, `links`, `media`. Tags: `<platform>`,
+`<platform>-saved` + LLM auto-tags.
+
+Search filters: `kb search "query" --source x --author karpathy --since 2026-01-01 --until 2026-06-30 --type post`.
+
+Export files hold personal data: keep them in `~/.kb/imports/`, never in the repo.
 
 ## Tool Interface
 

@@ -11,6 +11,7 @@
 //   2. The rendered DOM: fallback for posts loaded before the wrapper existed.
 //
 // Progress: window.__kbImport.status / .count / .done
+// Stop early: window.__kbImport.stop = true
 (() => {
   if (window.__kbImport && !window.__kbImport.done) return "already running";
 
@@ -187,7 +188,7 @@
     S.status = "scrolling";
     if (!prev) window.scrollTo(0, 0);
     let idle = 0, steps = 0;
-    while (idle < 6) {
+    while (idle < 6 && !S.stop) {
       const why = blocked();
       if (why) { S.status = "stopped: " + why; S.error = why; S.done = true; return; }
       const before = S.count;

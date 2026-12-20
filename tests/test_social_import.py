@@ -83,3 +83,21 @@ async def test_plain_add_still_works(kb):
     assert res.type == "text" and res.child_chunks_stored == 1
     out = await kb.search("qdrant note")
     assert any(r.document_id == res.document_id for r in out.final_results)
+
+
+async def test_import_aborts_on_auth_error(kb, x_export, monkeypatch):
+    import httpx
+    import openai
+
+    calls = 0
+
+    async def boom(**kw):
+        nonlocal calls
+        calls += 1
+        req = httpx.Request("POST", "https://example.invalid")
+        raise openai.AuthenticationError("API key expired.", response=httpx.Response(401, request=req), body=None)
+
+    monkeypatch.setattr(kb, "add_document", boom)
+    posts, _ = social.load_export(x_export, "x")
+    report = await social.import_posts(kb, posts, "x")
+    assert calls == 1 and report.added == 0 and report.aborted and len(report.failed) == 1

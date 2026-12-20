@@ -173,6 +173,18 @@ class ImportReport:
     skipped_existing: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)   # (url, error)
     parse_errors: list[str] = field(default_factory=list)
+    aborted: str | None = None     # set when a fatal (auth/quota) error stopped the run
+
+
+def _is_fatal(e: Exception) -> bool:
+    """Errors that will repeat for every post: auth, permission, out of credit."""
+    try:
+        import openai
+    except ImportError:  # pragma: no cover
+        return False
+    if isinstance(e, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return True
+    return isinstance(e, openai.APIStatusError) and e.status_code == 402
 
 
 async def import_posts(
@@ -204,9 +216,15 @@ async def import_posts(
                 existing.add(post.url)
                 report.added += 1
                 status = "added"
-            except Exception as e:  # keep going; report at the end
+            except Exception as e:
                 report.failed.append((post.url, f"{type(e).__name__}: {e}"))
-                status = "failed"
+                if _is_fatal(e):
+                    # Bad/expired key or no credit: every later post would fail too.
+                    report.aborted = f"{type(e).__name__}: {e}"
+                    if on_progress:
+                        on_progress(i, post, "failed")
+                    break
+                status = "failed"  # keep going; report at the end
         if on_progress:
             on_progress(i, post, status)
     return report

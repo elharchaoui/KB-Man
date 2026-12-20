@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 *.egg-info/
 .env
+
+# Saved-post exports (personal data) — keep in ~/.kb/imports
+kb-x-bookmarks*.json
+kb-linkedin-saved*.json

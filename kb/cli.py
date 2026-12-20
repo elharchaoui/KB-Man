@@ -295,6 +295,9 @@ def _import_command(platform: str):
         )
         for url, err in report.failed:
             click.echo(f"  ! {url}: {err}", err=True)
+        if report.aborted:
+            click.echo(f"Stopped early (fatal API error): {report.aborted}\n"
+                       "Fix the API key / credit and re-run; stored posts are skipped.", err=True)
         if report.failed:
             sys.exit(2)
 
