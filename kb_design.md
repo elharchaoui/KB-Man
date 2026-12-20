@@ -438,6 +438,11 @@ exposes it), `imported_at`, `links`, `media`. Tags: `<platform>`,
 `<platform>-saved` + LLM auto-tags.
 
 Search filters: `kb search "query" --source x --author karpathy --since 2026-01-01 --until 2026-06-30 --type post`.
+`--since/--until` range over `posted_at`; `--imported-since/--imported-until` over `imported_at`.
+A bare date covers the whole day (until 2026-11-30 = through 23:59:59 UTC).
+With `qdrant_url` set (server mode), setup creates payload indexes: keyword on
+`platform`, `type`, `document_id`, `source`; datetime on `posted_at`, `imported_at`;
+prefix text on `author_search`. Embedded mode filters by scan (indexes are a no-op there).
 
 Export files hold personal data: keep them in `~/.kb/imports/`, never in the repo.
 

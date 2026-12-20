@@ -101,3 +101,50 @@ async def test_import_aborts_on_auth_error(kb, x_export, monkeypatch):
     posts, _ = social.load_export(x_export, "x")
     report = await social.import_posts(kb, posts, "x")
     assert calls == 1 and report.added == 0 and report.aborted and len(report.failed) == 1
+
+
+async def test_imported_date_filter(kb, x_export):
+    posts, _ = social.load_export(x_export, "x")
+    await social.import_posts(kb, posts, "x")
+    out = await kb.search("anything", filters=SearchFilters(imported_since="2000-01-01"))
+    assert len({r.document_id for r in out.final_results}) == 2
+    out = await kb.search("anything", filters=SearchFilters(imported_until="2000-01-01"))
+    assert out.final_results == []
+
+
+def test_build_filter_month_range():
+    from kb.store.qdrant import build_filter
+
+    f = build_filter(SearchFilters(since="2026-11-01", until="2026-11-30", platform="x"))
+    keys = {c.key: c for c in f.must}
+    assert keys["platform"].match.value == "x"
+    r = keys["posted_at"].range
+    assert r.gte.isoformat().startswith("2026-11-01T00:00:00")
+    assert r.lte.isoformat().startswith("2026-11-30T23:59:59")
+    assert build_filter(SearchFilters()) is None
+
+
+async def test_server_mode_creates_payload_indexes(config):
+    from types import SimpleNamespace
+
+    from kb.store.qdrant import PAYLOAD_INDEXES, QdrantStore
+
+    created = []
+
+    class FakeClient:
+        async def get_collections(self):
+            return SimpleNamespace(collections=[SimpleNamespace(name="parent_summaries"),
+                                                SimpleNamespace(name="child_chunks")])
+
+        async def get_collection(self, name):
+            return SimpleNamespace(payload_schema={"type": object()})
+
+        async def create_payload_index(self, collection, field_name, field_schema):
+            created.append((collection, field_name))
+
+    config.qdrant_url = "http://localhost:6333"
+    store = QdrantStore(config)
+    store._client = FakeClient()
+    await store.setup()
+    expected = {(c, f) for c in ("parent_summaries", "child_chunks") for f in PAYLOAD_INDEXES if f != "type"}
+    assert set(created) == expected

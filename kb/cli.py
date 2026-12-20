@@ -121,19 +121,25 @@ async def add(ctx: click.Context, input: str, tags: tuple[str, ...]) -> None:
 @click.option("--type", "doc_type", type=click.Choice(["url", "text", "code", "post"]), help="Only this document type")
 @click.option("--since", help="Only posts published on/after this date (YYYY-MM-DD)")
 @click.option("--until", help="Only posts published on/before this date (YYYY-MM-DD)")
+@click.option("--imported-since", help="Only posts imported on/after this date (YYYY-MM-DD)")
+@click.option("--imported-until", help="Only posts imported on/before this date (YYYY-MM-DD)")
 @click.pass_context
 @async_command
 async def search(
     ctx: click.Context, query: str, k: int, raw: bool,
     platform: str | None, author: str | None, doc_type: str | None,
     since: str | None, until: str | None,
+    imported_since: str | None, imported_until: str | None,
 ) -> None:
     """Search the knowledge base."""
     config: Config = ctx.obj["config"]
     kb = _make_kb(config)
     await kb.startup()
 
-    filters = SearchFilters(platform=platform, author=author, type=doc_type, since=since, until=until)
+    filters = SearchFilters(
+        platform=platform, author=author, type=doc_type, since=since, until=until,
+        imported_since=imported_since, imported_until=imported_until,
+    )
     click.echo(f"Searching: {query!r}\n")
     output = await kb.search(query, k=k, filters=None if filters.is_empty() else filters)
 

@@ -9,6 +9,7 @@ from pathlib import Path
 class Config:
     # Storage
     qdrant_path: str = "~/.kb/qdrant"
+    qdrant_url: str | None = None  # e.g. "http://localhost:6333"; overrides qdrant_path
 
     # Chunking
     child_chunk_size: int = 128

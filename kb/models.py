@@ -62,10 +62,13 @@ class DeleteResult:
 class SearchFilters:
     """Payload filters for search. All set fields must match (AND)."""
     platform: str | None = None          # "x" | "linkedin"
-    author: str | None = None            # matches author name or handle (case-insensitive substring via text match)
+    author: str | None = None            # substring of author name or handle (case-insensitive)
     type: str | None = None              # "url" | "text" | "code" | "post"
     since: str | None = None             # ISO date, inclusive, on posted_at
     until: str | None = None             # ISO date, inclusive, on posted_at
+    imported_since: str | None = None    # ISO date, inclusive, on imported_at
+    imported_until: str | None = None    # ISO date, inclusive, on imported_at
 
     def is_empty(self) -> bool:
-        return not any((self.platform, self.author, self.type, self.since, self.until))
+        return not any((self.platform, self.author, self.type, self.since, self.until,
+                        self.imported_since, self.imported_until))
