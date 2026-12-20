@@ -19,7 +19,26 @@
     source: "linkedin", status: "starting", count: prev?.posts?.size || 0, done: false,
     posts: prev?.posts || new Map(), order: prev?.order || [], error: null,
   });
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Sleep via a Worker: page timers in a hidden/occluded tab are throttled
+  // to ~1/min, which stalls the run. Falls back to setTimeout (e.g. if CSP
+  // blocks blob: workers).
+  const sleep = (() => {
+    let w = null, seq = 0;
+    const waiting = new Map();
+    try {
+      w = new Worker(URL.createObjectURL(new Blob(
+        ["onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)"],
+        { type: "text/javascript" },
+      )));
+      w.onmessage = (e) => { waiting.get(e.data)?.(); waiting.delete(e.data); };
+    } catch (e) { w = null; }
+    return (ms) => new Promise((r) => {
+      if (!w) return setTimeout(r, ms);
+      const id = ++seq;
+      waiting.set(id, r);
+      w.postMessage({ id, ms });
+    });
+  })();
   const rand = (a, b) => a + Math.random() * (b - a);
 
   function activityDate(id) {
